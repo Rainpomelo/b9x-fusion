@@ -2,6 +2,13 @@
 
 将飞智 B9X 半导体制冷散热器原生接入小米 HyperOS 融合设备中心的 LSPosed 模块（基于 Hook `com.milink.service` 实现，无需安装第三方控制 App）。
 
+## 效果预览
+
+<p align="left">
+  <img src="docs/preview-card.jpg" width="260" alt="融合设备中心卡片" />
+  <img src="docs/preview-dialog.png" width="260" alt="B9X 控制弹窗" />
+</p>
+
 ## 主要功能
 
 - **原生设备卡片**：在 HyperOS 融合设备中心展示 B9X 卡片，显示实时温度、当前功率与连接状态。
