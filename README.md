@@ -22,7 +22,7 @@
 
 ## 使用方法
 
-1. 安装 `b9x-fusion.apk`。
+1. 前往 [Releases](https://github.com/Rainpomelo/b9x-fusion/releases) 下载最新版 APK 并安装。
 2. 在 LSPosed 中启用模块，作用域勾选 **小米互联通信服务**（`com.milink.service`）。
 3. 强行停止或重启一次 `com.milink.service`（或重启手机）。
 4. 打开系统「融合设备中心」，靠近散热器即可自动识别并控制。
