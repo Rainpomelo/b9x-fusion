@@ -15,6 +15,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -32,7 +33,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -640,7 +644,24 @@ public final class B9xDetailDialog {
         }
     }
 
-    // ---- Native CirculateWorld helpers (MaterialUtils, BlurUtils, t, Folme) ----
+    // ---- Native CirculateWorld helpers (MaterialUtils, BlurUtils, ViewTreeFade, Folme) ----
+
+    private static volatile Class<?> cachedViewTreeClass;
+    private static volatile Method cachedViewTreeHide;
+    private static volatile Method cachedViewTreeShow;
+    private static volatile Class<?> cachedBlurUtilsClass;
+    private static volatile Method cachedBlurRadiusMethod;
+    private static volatile Class<?> cachedMatUtilsClass;
+    private static volatile Method cachedMatApplyPanelMethod;
+    private static volatile Method cachedMatClearMethod;
+    private static volatile List<Method> cachedMatBoolViewMethods;
+
+    private static final Comparator<Method> METHOD_NAME_CMP = new Comparator<Method>() {
+        @Override
+        public int compare(Method a, Method b) {
+            return a.getName().compareTo(b.getName());
+        }
+    };
 
     private static void invokeViewTreeFade(boolean hide) {
         Object tObj = MilinkDeviceHook.getViewTreeRoot();
@@ -648,11 +669,98 @@ public final class B9xDetailDialog {
             return;
         }
         try {
-            Method m = tObj.getClass().getMethod(hide ? "h" : "m");
-            m.invoke(tObj);
+            Class<?> cls = tObj.getClass();
+            if (cachedViewTreeClass != cls) {
+                List<Method> voidMethods = new ArrayList<>();
+                for (Method m : cls.getDeclaredMethods()) {
+                    if (Modifier.isPublic(m.getModifiers())
+                            && !Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == void.class
+                            && m.getParameterCount() == 0) {
+                        voidMethods.add(m);
+                    }
+                }
+                voidMethods.sort(METHOD_NAME_CMP);
+                cachedViewTreeHide = voidMethods.size() >= 1 ? voidMethods.get(0) : null;
+                cachedViewTreeShow = voidMethods.size() >= 2 ? voidMethods.get(1) : null;
+                cachedViewTreeClass = cls;
+            }
+            Method target = hide ? cachedViewTreeHide : cachedViewTreeShow;
+            if (target != null) {
+                target.invoke(tObj);
+            }
         } catch (Throwable tr) {
-            Log.w(TAG, "t." + (hide ? "h" : "m") + " failed: " + tr.getMessage());
+            Log.w(TAG, "viewTreeFade(" + hide + ") failed: " + tr.getMessage());
         }
+    }
+
+    private static Class<?> ensureMaterialUtils(ClassLoader hostCl) throws ClassNotFoundException {
+        Class<?> matUtils = Class.forName("com.milink.util.MaterialUtils", false, hostCl);
+        if (cachedMatUtilsClass != matUtils) {
+            List<Method> viewIntMethods = new ArrayList<>();
+            List<Method> viewVoidMethods = new ArrayList<>();
+            List<Method> boolViewMethods = new ArrayList<>();
+            for (Method m : matUtils.getDeclaredMethods()) {
+                if (!Modifier.isStatic(m.getModifiers())) {
+                    continue;
+                }
+                Class<?>[] pt = m.getParameterTypes();
+                if (m.getReturnType() == void.class && pt.length == 2 && pt[0] == View.class && pt[1] == int.class
+                        && Modifier.isPublic(m.getModifiers())) {
+                    viewIntMethods.add(m);
+                } else if (m.getReturnType() == void.class && pt.length == 1 && pt[0] == View.class
+                        && Modifier.isPublic(m.getModifiers())) {
+                    viewVoidMethods.add(m);
+                } else if (m.getReturnType() == boolean.class && pt.length == 1 && pt[0] == View.class) {
+                    m.setAccessible(true);
+                    boolViewMethods.add(m);
+                }
+            }
+            viewIntMethods.sort(METHOD_NAME_CMP);
+            viewVoidMethods.sort(METHOD_NAME_CMP);
+            Method panelMethod = viewIntMethods.size() >= 2 ? viewIntMethods.get(1) : null;
+            Method clearMethod = null;
+            if (panelMethod != null) {
+                String pName = panelMethod.getName();
+                for (Method m : viewVoidMethods) {
+                    if (m.getName().compareTo(pName) > 0) {
+                        clearMethod = m;
+                        break;
+                    }
+                }
+            }
+            cachedMatApplyPanelMethod = panelMethod;
+            cachedMatClearMethod = clearMethod;
+            cachedMatBoolViewMethods = boolViewMethods;
+            cachedMatUtilsClass = matUtils;
+        }
+        return matUtils;
+    }
+
+    private static boolean isMaterialSupported(ClassLoader hostCl, View view) {
+        if (hostCl == null || view == null) {
+            return false;
+        }
+        try {
+            ensureMaterialUtils(hostCl);
+            List<Method> checks = cachedMatBoolViewMethods;
+            if (checks == null) {
+                return false;
+            }
+            for (Method m : checks) {
+                if (!Modifier.isPublic(m.getModifiers())) {
+                    continue;
+                }
+                try {
+                    if (Boolean.TRUE.equals(m.invoke(null, view))) {
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static void setRoundOutline(View view, final float radiusPx) {
@@ -683,20 +791,32 @@ public final class B9xDetailDialog {
         }
         try {
             Class<?> blurUtils = Class.forName("com.miui.circulate.world.utils.BlurUtils", false, hostCl);
-            blurUtils.getMethod("E", Context.class, View.class, float.class)
-                    .invoke(null, ctx, card, 110.0f);
+            if (cachedBlurUtilsClass != blurUtils) {
+                Method resolved = null;
+                for (Method m : blurUtils.getDeclaredMethods()) {
+                    if (Modifier.isPublic(m.getModifiers()) && Modifier.isStatic(m.getModifiers())
+                            && m.getReturnType() == void.class
+                            && Arrays.equals(m.getParameterTypes(), new Class<?>[]{Context.class, View.class, float.class})) {
+                        resolved = m;
+                        break;
+                    }
+                }
+                cachedBlurRadiusMethod = resolved;
+                cachedBlurUtilsClass = blurUtils;
+            }
+            if (cachedBlurRadiusMethod != null) {
+                cachedBlurRadiusMethod.invoke(null, ctx, card, 110.0f);
+            }
         } catch (Throwable tr) {
-            Log.w(TAG, "BlurUtils.E skipped: " + tr.getMessage());
+            Log.w(TAG, "BlurUtils blur skipped: " + tr.getMessage());
         }
         try {
-            Class<?> matUtils = Class.forName("com.milink.util.MaterialUtils", false, hostCl);
-            boolean supported = (Boolean) matUtils.getMethod("s", View.class).invoke(null, card);
-            if (supported) {
-                matUtils.getMethod("k", View.class, int.class).invoke(null, card, 0);
+            if (isMaterialSupported(hostCl, card) && cachedMatApplyPanelMethod != null) {
+                cachedMatApplyPanelMethod.invoke(null, card, 0);
                 tracked.add(card);
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "MaterialUtils.k(panel) skipped: " + tr.getMessage());
+            Log.w(TAG, "MaterialUtils panel(0) skipped: " + tr.getMessage());
         }
     }
 
@@ -714,32 +834,29 @@ public final class B9xDetailDialog {
             return;
         }
         try {
-            Class<?> matUtils = Class.forName("com.milink.util.MaterialUtils", false, hostCl);
-            boolean supported = (Boolean) matUtils.getMethod("s", View.class).invoke(null, view);
-            if (!supported) {
+            if (!isMaterialSupported(hostCl, view) || cachedMatApplyPanelMethod == null) {
                 return;
             }
-            matUtils.getMethod("k", View.class, int.class).invoke(null, view, panelType);
+            cachedMatApplyPanelMethod.invoke(null, view, panelType);
             if (!tracked.contains(view)) {
                 tracked.add(view);
             }
-            // com.milink.util.w.m() sets cornerRadius to 20dp; preserve exact pill radii (25dp/31dp/17dp)
+            // Preserves exact pill radii (25dp/31dp/17dp) if host material sets a default 20dp corner
             Drawable bg = view.getBackground();
             if (bg instanceof GradientDrawable) {
                 ((GradientDrawable) bg).setCornerRadius(radiusPx);
             }
         } catch (Throwable tr) {
-            Log.w(TAG, "MaterialUtils.k(" + panelType + ") failed: " + tr.getMessage());
+            Log.w(TAG, "MaterialUtils panel(" + panelType + ") failed: " + tr.getMessage());
         }
     }
 
     private static int getMaterialStyle(ClassLoader hostCl, Context ctx) {
-        if (hostCl == null) {
+        if (ctx == null) {
             return -1;
         }
         try {
-            Class<?> matUtils = Class.forName("com.milink.util.MaterialUtils", false, hostCl);
-            return (Integer) matUtils.getMethod("o", Context.class).invoke(null, ctx);
+            return Settings.Secure.getInt(ctx.getContentResolver(), "material_style", -1);
         } catch (Throwable ignored) {
             return -1;
         }
@@ -750,8 +867,10 @@ public final class B9xDetailDialog {
             return;
         }
         try {
-            Class<?> matUtils = Class.forName("com.milink.util.MaterialUtils", false, hostCl);
-            matUtils.getMethod("l", View.class).invoke(null, view);
+            ensureMaterialUtils(hostCl);
+            if (cachedMatClearMethod != null) {
+                cachedMatClearMethod.invoke(null, view);
+            }
         } catch (Throwable ignored) {
         }
     }

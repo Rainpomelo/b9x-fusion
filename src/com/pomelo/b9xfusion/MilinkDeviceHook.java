@@ -18,26 +18,57 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Hooks com.milink.service:ui (融合设备中心) to surface Flydigi B9X as a native nearby device card
- * alongside REDMI Buds 8 Pro, with live temperature/cooling status, quick toggle,
- * and native view-tree/Folme/MaterialUtils integration.
+ * Hooks com.milink.service:ui (融合设备中心) using structural runtime discovery
+ * so obfuscated symbol renames across HyperOS / Milink updates do not break B9X integration.
  */
 public final class MilinkDeviceHook {
 
     private static final String TARGET_PKG = "com.milink.service";
+    private static final String ROOT_LAYOUT_CLS = "com.miui.circulate.world.view.ball.RootLayout";
+    private static final String DELEGATE_ADAPTER_CLS = "com.milink.cardframelibrary.adapters.DelegateAdapter";
+    private static final String ADAPTERS_PKG_PREFIX = "com.milink.cardframelibrary.adapters.";
+    private static final String DEVICELIST_PKG_PREFIX = "com.miui.circulate.world.ui.devicelist.";
+    private static final String FROZEN_LAYOUT_CLS = "com.miui.circulate.world.view.FrozenLayout";
+    private static final String NOT_FIND_CARD_CLS = "com.miui.circulate.world.ui.help.NotFindCard";
+    private static final String MIJIA_PKG_PREFIX = "com.xiaomi.smarthome.";
+
     private static final int TAG_IS_B9X = 0x7B900001;
     private static final int TAG_ORIG_BG = 0x7B900002;
     private static final int TAG_IDS_CACHE = 0x7B900003;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Object HOOK_LOCK = new Object();
+
     private static volatile ClassLoader hostClassLoader;
     private static volatile WeakReference<Object> activeAdapterRef;
+    private static volatile WeakReference<Object> activeDelegateAdapterRef;
+    private static volatile WeakReference<Object> activePinAdapterRef;
+    private static volatile WeakReference<Object> activeNearbyHeaderRef;
+    private static volatile WeakReference<Object> activeMijiaSpacerRef;
+    private static volatile WeakReference<Object> activeMijiaHeaderRef;
     private static volatile WeakReference<Object> activeRootLayoutRef;
     private static volatile WeakReference<Activity> activeActivityRef;
+
+    private static volatile Field rootDelegateField;
+    private static volatile Field rootViewTreeField;
+    private static volatile Field rootNotFindCardField;
+    private static volatile Field delegateListField;
+    private static volatile Field delegateCountMapField;
+    private static volatile Field nearbyListField;
+    private static volatile Field wrapperVisibleField;
+
+    private static volatile Class<?> hookedNearbyAdapterClass;
+    private static volatile Class<?> hookedWrapperClass;
+
     private static volatile boolean listenerRegistered = false;
     private static volatile boolean loggedFirstBind = false;
     private static volatile boolean b9xCardShown = false;
@@ -50,12 +81,13 @@ public final class MilinkDeviceHook {
     }
 
     public static Object getViewTreeRoot() {
-        Object rl = activeRootLayoutRef != null ? activeRootLayoutRef.get() : null;
-        if (rl == null) {
+        Object rl = getRef(activeRootLayoutRef);
+        Field f = rootViewTreeField;
+        if (rl == null || f == null) {
             return null;
         }
         try {
-            return XposedHelpers.getObjectField(rl, "C");
+            return f.get(rl);
         } catch (Throwable ignored) {
             return null;
         }
@@ -86,10 +118,21 @@ public final class MilinkDeviceHook {
     public static void install(ClassLoader cl) {
         hostClassLoader = cl;
         ensureStateListener();
-        hookNearbyAdapter(cl);
-        hookRootLayoutHeaders(cl);
-        hookCirculateActivity(cl);
+        try {
+            hookRootLayout(cl);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+        try {
+            hookCirculateActivity(cl);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
         XposedBridge.log("[B9xFusion] Hooks installed in com.milink.service");
+    }
+
+    private static Object getRef(WeakReference<Object> ref) {
+        return ref != null ? ref.get() : null;
     }
 
     private static void ensureStateListener() {
@@ -120,74 +163,242 @@ public final class MilinkDeviceHook {
         });
     }
 
-    private static void refreshNearbySectionStructure() {
-        Object adapter = activeAdapterRef != null ? activeAdapterRef.get() : null;
-        Object rootLayout = activeRootLayoutRef != null ? activeRootLayoutRef.get() : null;
-        if (rootLayout != null) {
-            try {
-                Object delegateAdapter = XposedHelpers.getObjectField(rootLayout, "L");
-                if (delegateAdapter != null) {
-                    XposedHelpers.callMethod(delegateAdapter, "A");
-                    try {
-                        if (adapter != null) {
-                            XposedHelpers.callMethod(adapter, "notifyDataSetChanged");
-                        }
-                        XposedHelpers.callMethod(rootLayout, "S2", true);
-                    } finally {
-                        XposedHelpers.callMethod(delegateAdapter, "C");
-                    }
-                    try {
-                        XposedHelpers.callMethod(rootLayout, "T2");
-                        XposedHelpers.callMethod(rootLayout, "z1");
-                    } catch (Throwable ignored) {
-                    }
-                    return;
-                }
-            } catch (Throwable t) {
-                XposedBridge.log(t);
-            }
-        }
-        if (adapter != null) {
-            try {
-                XposedHelpers.callMethod(adapter, "notifyDataSetChanged");
-            } catch (Throwable ignored) {
-            }
-        }
-        if (rootLayout != null) {
-            try {
-                XposedHelpers.callMethod(rootLayout, "S2", false);
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private static void refreshB9xCardItem() {
-        final Object adapter = activeAdapterRef != null ? activeAdapterRef.get() : null;
-        if (adapter == null || !b9xCardShown) {
+    private static void hookRootLayout(ClassLoader cl) {
+        Class<?> rootLayoutClass = XposedHelpers.findClassIfExists(ROOT_LAYOUT_CLS, cl);
+        if (rootLayoutClass == null) {
+            XposedBridge.log("[B9xFusion] RootLayout class not found");
             return;
         }
-        try {
-            List<?> list = (List<?>) XposedHelpers.getObjectField(adapter, "I");
-            int realSize = list == null ? 0 : list.size();
-            XposedHelpers.callMethod(adapter, "notifyItemChanged", realSize);
-        } catch (Throwable ignored) {
-        }
-    }
+        resolveRootLayoutFields(rootLayoutClass);
 
-    private static void hookNearbyAdapter(ClassLoader cl) {
-        Class<?> adapterClass = XposedHelpers.findClassIfExists(
-                "com.miui.circulate.world.view.ball.a0", cl);
-        if (adapterClass == null) {
-            XposedBridge.log("[B9xFusion] Nearby adapter class a0 not found");
-            return;
-        }
-
-        XposedBridge.hookAllConstructors(adapterClass, new XC_MethodHook() {
+        XposedBridge.hookAllConstructors(rootLayoutClass, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                activeAdapterRef = new WeakReference<>(param.thisObject);
+                onRootLayoutReady(param.thisObject);
             }
         });
+
+        XposedBridge.hookAllMethods(rootLayoutClass, "onAttachedToWindow", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                onRootLayoutReady(param.thisObject);
+            }
+        });
+    }
+
+    private static void resolveRootLayoutFields(Class<?> rootLayoutClass) {
+        for (Field f : rootLayoutClass.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            Class<?> type = f.getType();
+            String typeName = type.getName();
+            if (DELEGATE_ADAPTER_CLS.equals(typeName) && rootDelegateField == null) {
+                f.setAccessible(true);
+                rootDelegateField = f;
+            } else if (NOT_FIND_CARD_CLS.equals(typeName) && rootNotFindCardField == null) {
+                f.setAccessible(true);
+                rootNotFindCardField = f;
+            } else if (typeName.startsWith(DEVICELIST_PKG_PREFIX) && rootViewTreeField == null) {
+                if (hasFieldOfType(type, FROZEN_LAYOUT_CLS)) {
+                    f.setAccessible(true);
+                    rootViewTreeField = f;
+                }
+            }
+        }
+        if (rootDelegateField == null) {
+            XposedBridge.log("[B9xFusion] Failed to resolve DelegateAdapter field on RootLayout");
+        }
+    }
+
+    private static boolean hasFieldOfType(Class<?> cls, String targetTypeName) {
+        for (Field f : cls.getDeclaredFields()) {
+            if (targetTypeName.equals(f.getType().getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void onRootLayoutReady(Object rootLayout) {
+        if (rootLayout == null) {
+            return;
+        }
+        activeRootLayoutRef = new WeakReference<>(rootLayout);
+        Field delField = rootDelegateField;
+        if (delField == null) {
+            return;
+        }
+        Object delegateAdapter;
+        try {
+            delegateAdapter = delField.get(rootLayout);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+            return;
+        }
+        if (delegateAdapter == null) {
+            return;
+        }
+        activeDelegateAdapterRef = new WeakReference<>(delegateAdapter);
+
+        if (delegateListField == null) {
+            delegateListField = findSingleFieldAssignableTo(delegateAdapter.getClass(), List.class);
+        }
+        if (delegateListField == null) {
+            XposedBridge.log("[B9xFusion] Failed to resolve sub-adapter list on DelegateAdapter");
+            return;
+        }
+
+        List<?> subAdapters;
+        try {
+            Object raw = delegateListField.get(delegateAdapter);
+            if (!(raw instanceof List)) {
+                return;
+            }
+            subAdapters = (List<?>) raw;
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+            return;
+        }
+
+        List<Integer> wrapperIndices = new ArrayList<>();
+        for (int i = 0; i < subAdapters.size(); i++) {
+            Object sub = subAdapters.get(i);
+            if (isVisibleWrapper(sub)) {
+                wrapperIndices.add(i);
+            }
+        }
+
+        Object pinAdapter = null;
+        Object nearbyHeader = null;
+        Object nearbyAdapter = null;
+        Object mijiaSpacer = null;
+        Object mijiaHeader = null;
+
+        if (wrapperIndices.size() >= 1) {
+            int pIdx = wrapperIndices.get(0) + 1;
+            if (pIdx < subAdapters.size()) {
+                pinAdapter = subAdapters.get(pIdx);
+            }
+        }
+        if (wrapperIndices.size() >= 2) {
+            int hIdx = wrapperIndices.get(1);
+            nearbyHeader = subAdapters.get(hIdx);
+            if (hIdx + 1 < subAdapters.size()) {
+                nearbyAdapter = subAdapters.get(hIdx + 1);
+            }
+        }
+        if (wrapperIndices.size() >= 3) {
+            mijiaSpacer = subAdapters.get(wrapperIndices.get(2));
+        }
+        if (wrapperIndices.size() >= 4) {
+            mijiaHeader = subAdapters.get(wrapperIndices.get(3));
+        }
+
+        if (pinAdapter != null) {
+            activePinAdapterRef = new WeakReference<>(pinAdapter);
+        }
+        if (nearbyHeader != null) {
+            activeNearbyHeaderRef = new WeakReference<>(nearbyHeader);
+        }
+        if (nearbyAdapter != null) {
+            activeAdapterRef = new WeakReference<>(nearbyAdapter);
+        }
+        if (mijiaSpacer != null) {
+            activeMijiaSpacerRef = new WeakReference<>(mijiaSpacer);
+        }
+        if (mijiaHeader != null) {
+            activeMijiaHeaderRef = new WeakReference<>(mijiaHeader);
+        }
+
+        if (delegateCountMapField == null) {
+            Object probeKey = nearbyAdapter != null ? nearbyAdapter : nearbyHeader;
+            if (probeKey != null) {
+                delegateCountMapField = findCountMapField(delegateAdapter, probeKey);
+            }
+        }
+
+        synchronized (HOOK_LOCK) {
+            if (nearbyAdapter != null && hookedNearbyAdapterClass != nearbyAdapter.getClass()) {
+                hookedNearbyAdapterClass = nearbyAdapter.getClass();
+                installNearbyAdapterHooks(nearbyAdapter.getClass());
+            }
+            if (nearbyHeader != null && hookedWrapperClass != nearbyHeader.getClass()) {
+                hookedWrapperClass = nearbyHeader.getClass();
+                installVisibleWrapperHooks(nearbyHeader.getClass());
+            }
+        }
+    }
+
+    private static boolean isVisibleWrapper(Object sub) {
+        if (sub == null) {
+            return false;
+        }
+        Class<?> cls = sub.getClass();
+        if (!cls.getName().startsWith(ADAPTERS_PKG_PREFIX)) {
+            return false;
+        }
+        boolean hasBoolField = false;
+        boolean hasDelegateField = false;
+        for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            if (f.getType() == boolean.class) {
+                hasBoolField = true;
+            } else if (f.getType().getName().startsWith(ADAPTERS_PKG_PREFIX)) {
+                hasDelegateField = true;
+            }
+        }
+        if (!hasBoolField || !hasDelegateField) {
+            return false;
+        }
+        for (Method m : cls.getDeclaredMethods()) {
+            if (!Modifier.isStatic(m.getModifiers())
+                    && m.getReturnType() == void.class
+                    && m.getParameterCount() == 1
+                    && m.getParameterTypes()[0] == boolean.class) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Field findSingleFieldAssignableTo(Class<?> cls, Class<?> target) {
+        for (Field f : cls.getDeclaredFields()) {
+            if (!Modifier.isStatic(f.getModifiers()) && target.isAssignableFrom(f.getType())) {
+                f.setAccessible(true);
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private static Field findCountMapField(Object delegateAdapter, Object probeKey) {
+        for (Field f : delegateAdapter.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) || !Map.class.isAssignableFrom(f.getType())) {
+                continue;
+            }
+            f.setAccessible(true);
+            try {
+                Object val = f.get(delegateAdapter);
+                if (val instanceof Map && ((Map<?, ?>) val).containsKey(probeKey)) {
+                    return f;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void installNearbyAdapterHooks(Class<?> adapterClass) {
+        if (nearbyListField == null) {
+            nearbyListField = findSingleFieldAssignableTo(adapterClass, List.class);
+        }
+        if (nearbyListField == null) {
+            XposedBridge.log("[B9xFusion] Failed to resolve List field on " + adapterClass.getName());
+            return;
+        }
 
         XposedHelpers.findAndHookMethod(adapterClass, "getItemCount", new XC_MethodHook() {
             @Override
@@ -202,7 +413,6 @@ public final class MilinkDeviceHook {
             }
         });
 
-        // Hook all 2-arg and 3-arg onBindViewHolder methods cleanly
         XposedBridge.hookAllMethods(adapterClass, "onBindViewHolder", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
@@ -214,8 +424,10 @@ public final class MilinkDeviceHook {
                 }
                 activeAdapterRef = new WeakReference<>(param.thisObject);
                 int pos = (Integer) param.args[1];
-                List<?> list = (List<?>) XposedHelpers.getObjectField(param.thisObject, "I");
-                int realSize = list == null ? 0 : list.size();
+                int realSize = getRealNearbyCount(param.thisObject);
+                if (realSize < 0) {
+                    return;
+                }
 
                 Object holder = param.args[0];
                 View itemView = (View) XposedHelpers.getObjectField(holder, "itemView");
@@ -235,63 +447,186 @@ public final class MilinkDeviceHook {
                 }
             }
         });
+
+        XposedBridge.log("[B9xFusion] Dynamic nearbyAdapter hooked: " + adapterClass.getName()
+                + " listField=" + nearbyListField.getName());
     }
 
-    private static void hookRootLayoutHeaders(ClassLoader cl) {
-        Class<?> rootLayoutClass = XposedHelpers.findClassIfExists(
-                "com.miui.circulate.world.view.ball.RootLayout", cl);
-        if (rootLayoutClass == null) {
-            XposedBridge.log("[B9xFusion] RootLayout class not found");
+    private static void installVisibleWrapperHooks(Class<?> wrapperClass) {
+        if (wrapperVisibleField == null) {
+            for (Field f : wrapperClass.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) && f.getType() == boolean.class) {
+                    f.setAccessible(true);
+                    wrapperVisibleField = f;
+                    break;
+                }
+            }
+        }
+        int hookedCount = 0;
+        for (Method m : wrapperClass.getDeclaredMethods()) {
+            if (Modifier.isStatic(m.getModifiers())
+                    || m.getReturnType() != void.class
+                    || m.getParameterCount() != 1
+                    || m.getParameterTypes()[0] != boolean.class) {
+                continue;
+            }
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!b9xCardShown || param.args == null || param.args.length < 1) {
+                        return;
+                    }
+                    Object self = param.thisObject;
+                    if (self == getRef(activeNearbyHeaderRef)) {
+                        boolean hasPins = getAdapterCount(getRef(activePinAdapterRef)) > 0;
+                        boolean isMijia = hasMijiaContent(getRef(activeDelegateAdapterRef));
+                        int activeSections = (hasPins ? 1 : 0) + 1 + (isMijia ? 1 : 0);
+                        param.args[0] = activeSections >= 2;
+                    } else if (self == getRef(activeMijiaSpacerRef)) {
+                        param.args[0] = Boolean.TRUE;
+                    } else if (self == getRef(activeMijiaHeaderRef)) {
+                        if (hasMijiaContent(getRef(activeDelegateAdapterRef))) {
+                            param.args[0] = Boolean.TRUE;
+                        }
+                    }
+                }
+            });
+            hookedCount++;
+        }
+        XposedBridge.log("[B9xFusion] Dynamic VisibleWrapper hooked: " + wrapperClass.getName()
+                + " boolField=" + (wrapperVisibleField != null ? wrapperVisibleField.getName() : "none")
+                + " methods=" + hookedCount);
+    }
+
+    private static int getRealNearbyCount(Object nearbyAdapter) {
+        Field listField = nearbyListField;
+        if (nearbyAdapter == null || listField == null) {
+            return -1;
+        }
+        try {
+            Object raw = listField.get(nearbyAdapter);
+            return raw instanceof List ? ((List<?>) raw).size() : 0;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static int getAdapterCount(Object adapter) {
+        if (adapter == null) {
+            return 0;
+        }
+        try {
+            Object res = XposedHelpers.callMethod(adapter, "getItemCount");
+            return res instanceof Integer ? (Integer) res : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean hasMijiaContent(Object delegateAdapter) {
+        Field listField = delegateListField;
+        if (delegateAdapter == null || listField == null) {
+            return false;
+        }
+        try {
+            Object raw = listField.get(delegateAdapter);
+            if (!(raw instanceof List)) {
+                return false;
+            }
+            for (Object sub : (List<?>) raw) {
+                if (sub != null && sub.getClass().getName().startsWith(MIJIA_PKG_PREFIX)) {
+                    if (getAdapterCount(sub) > 0) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void setWrapperVisible(Object wrapper, boolean visible) {
+        Field f = wrapperVisibleField;
+        if (wrapper == null || f == null) {
             return;
         }
+        try {
+            f.setBoolean(wrapper, visible);
+        } catch (Throwable ignored) {
+        }
+    }
 
-        XposedBridge.hookAllConstructors(rootLayoutClass, new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                activeRootLayoutRef = new WeakReference<>(param.thisObject);
-            }
-        });
+    @SuppressWarnings("unchecked")
+    private static void refreshNearbySectionStructure() {
+        Object delegateAdapter = getRef(activeDelegateAdapterRef);
+        Object nearbyAdapter = getRef(activeAdapterRef);
+        Object nearbyHeader = getRef(activeNearbyHeaderRef);
+        Object mijiaSpacer = getRef(activeMijiaSpacerRef);
+        Object mijiaHeader = getRef(activeMijiaHeaderRef);
+        Object pinAdapter = getRef(activePinAdapterRef);
+        Object rootLayout = getRef(activeRootLayoutRef);
 
-        XposedBridge.hookAllMethods(rootLayoutClass, "onAttachedToWindow", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                activeRootLayoutRef = new WeakReference<>(param.thisObject);
-            }
-        });
+        boolean hasPins = getAdapterCount(pinAdapter) > 0;
+        int realNearby = getRealNearbyCount(nearbyAdapter);
+        boolean hasNearby = (realNearby > 0) || b9xCardShown;
+        boolean isMijia = hasMijiaContent(delegateAdapter);
+        int activeSections = (hasPins ? 1 : 0) + (hasNearby ? 1 : 0) + (isMijia ? 1 : 0);
+        boolean multipleSections = activeSections >= 2;
 
-        XposedHelpers.findAndHookMethod(rootLayoutClass, "S2", boolean.class, new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                activeRootLayoutRef = new WeakReference<>(param.thisObject);
-                if (!b9xCardShown) {
-                    return;
+        setWrapperVisible(nearbyHeader, hasNearby && multipleSections);
+        setWrapperVisible(mijiaSpacer, hasPins || hasNearby);
+        if (mijiaHeader != null && isMijia) {
+            setWrapperVisible(mijiaHeader, multipleSections);
+        }
+
+        if (delegateAdapter != null) {
+            try {
+                if (delegateListField != null && delegateCountMapField != null) {
+                    Object rawList = delegateListField.get(delegateAdapter);
+                    Object rawMap = delegateCountMapField.get(delegateAdapter);
+                    if (rawList instanceof List && rawMap instanceof Map) {
+                        Map<Object, Integer> countMap = (Map<Object, Integer>) rawMap;
+                        for (Object sub : (List<?>) rawList) {
+                            if (sub != null) {
+                                countMap.put(sub, getAdapterCount(sub));
+                            }
+                        }
+                    }
                 }
-                try {
-                    boolean silent = (Boolean) param.args[0];
-                    List<?> pins = null;
-                    try {
-                        pins = (List<?>) XposedHelpers.getObjectField(param.thisObject, "x0");
-                    } catch (Throwable ignored) {
-                    }
-                    Object nearbyHeader = XposedHelpers.getObjectField(param.thisObject, "P");
-                    Object mijiaMgr = XposedHelpers.getObjectField(param.thisObject, "Q");
-
-                    boolean hasPins = pins != null && !pins.isEmpty();
-                    boolean isMijiaActive = mijiaMgr != null && Boolean.TRUE.equals(XposedHelpers.callMethod(mijiaMgr, "X"));
-                    int activeSections = (hasPins ? 1 : 0) + 1 + (isMijiaActive ? 1 : 0);
-                    boolean multipleSections = activeSections >= 2;
-
-                    if (nearbyHeader != null) {
-                        XposedHelpers.callMethod(nearbyHeader, silent ? "T" : "S", multipleSections);
-                    }
-                    if (mijiaMgr != null) {
-                        XposedHelpers.callMethod(mijiaMgr, "p0", true, silent);
-                    }
-                } catch (Throwable t) {
-                    XposedBridge.log(t);
-                }
+                XposedHelpers.callMethod(delegateAdapter, "notifyDataSetChanged");
+            } catch (Throwable t) {
+                XposedBridge.log(t);
             }
-        });
+        } else if (nearbyAdapter != null) {
+            try {
+                XposedHelpers.callMethod(nearbyAdapter, "notifyDataSetChanged");
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (b9xCardShown && rootLayout != null && rootNotFindCardField != null) {
+            try {
+                Object notFind = rootNotFindCardField.get(rootLayout);
+                if (notFind instanceof View && ((View) notFind).getVisibility() == View.VISIBLE) {
+                    ((View) notFind).setVisibility(View.GONE);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void refreshB9xCardItem() {
+        final Object adapter = getRef(activeAdapterRef);
+        if (adapter == null || !b9xCardShown) {
+            return;
+        }
+        try {
+            int realSize = getRealNearbyCount(adapter);
+            if (realSize >= 0) {
+                XposedHelpers.callMethod(adapter, "notifyItemChanged", realSize);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void hookCirculateActivity(ClassLoader cl) {
@@ -334,10 +669,10 @@ public final class MilinkDeviceHook {
             }
         });
 
-        XposedHelpers.findAndHookMethod(actClass, "dispatchKeyEvent", KeyEvent.class, new XC_MethodHook() {
+        hookHierarchyMethod(actClass, "dispatchKeyEvent", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!B9xDetailDialog.isShowing()) {
+                if (!actClass.isInstance(param.thisObject) || !B9xDetailDialog.isShowing()) {
                     return;
                 }
                 KeyEvent event = (KeyEvent) param.args[0];
@@ -348,7 +683,21 @@ public final class MilinkDeviceHook {
                     param.setResult(Boolean.TRUE);
                 }
             }
-        });
+        }, KeyEvent.class);
+    }
+
+    private static void hookHierarchyMethod(Class<?> startClass, String name, XC_MethodHook hook, Class<?>... params) {
+        Class<?> c = startClass;
+        while (c != null) {
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                XposedBridge.hookMethod(m, hook);
+                return;
+            } catch (NoSuchMethodException ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        XposedBridge.log("[B9xFusion] Method not found in hierarchy: " + startClass.getName() + "#" + name);
     }
 
     private static CardViewIds getCardViewIds(View itemView) {
