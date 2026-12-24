@@ -51,3 +51,7 @@ pwsh -File .\build_and_install.ps1 -Device 192.168.x.x:5555
 ## 注意事项
 
 本模块仅针对 HyperOS `com.milink.service` 与飞智 B9X 协议实测适配，不同系统版本升级融合设备中心后可能需要同步调整 Hook 点。
+
+## 许可协议
+
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)（Source-Available，非 OSI 开源）。
