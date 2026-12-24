@@ -1,5 +1,7 @@
 # B9X 融合设备中心 (`com.pomelo.b9xfusion`)
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 将飞智 B9X 半导体制冷散热器原生接入小米 HyperOS 融合设备中心的 LSPosed 模块（基于 Hook `com.milink.service` 实现，无需安装第三方控制 App）。
 
 ## 效果预览
